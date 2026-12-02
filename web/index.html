@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="OpenWRT interface and client traffic monitor">
+  <title>Network Traffic | iftop-webui</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="page-header">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><path d="M5 21h4l4-12 6 17 4-12h4" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+        <h1>Network Traffic</h1>
+      </div>
+      <div class="connection-panel"><span id="connection" class="connection pending" role="status"><span class="status-dot"></span><span id="connection-text">Connecting</span></span><span id="updated" class="updated"></span></div>
+    </header>
+    <div id="notice" class="notice" role="status" hidden></div>
+
+    <section class="panel" aria-labelledby="interfaces-title">
+      <div class="panel-heading"><h2 id="interfaces-title">Interfaces <span id="interface-count" class="count">—</span></h2><div class="legend"><span class="upload">↑ Upload / TX</span><span class="download">↓ Download / RX</span></div></div>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Interface rates; scroll horizontally">
+        <table class="interface-table"><thead><tr><th scope="col">Interface</th><th scope="col">Upload</th><th scope="col">Download</th><th scope="col" class="trend-column">5-Minute Trend</th><th scope="col">Max Upload (5m)</th><th scope="col">Max Download (5m)</th></tr></thead><tbody id="interfaces-body"><tr class="empty"><td colspan="6">Loading interfaces…</td></tr></tbody></table>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="clients-title">
+      <div class="panel-heading"><h2 id="clients-title">Clients <span id="client-count" class="count">—</span></h2><div class="legend"><span class="upload">↑ Upload</span><span class="download">↓ Download</span></div></div>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Client rates; scroll horizontally">
+        <table class="client-table"><thead><tr><th scope="col">Hostname / IP</th><th scope="col">Interface</th><th scope="col">Upload</th><th scope="col">Download</th><th scope="col" class="trend-column">5-Minute Trend</th><th scope="col">Max Upload (5m)</th><th scope="col">Max Download (5m)</th></tr></thead><tbody id="clients-body"><tr class="empty"><td colspan="7">Loading clients…</td></tr></tbody></table>
+      </div>
+    </section>
+    <noscript><p class="notice">Enable JavaScript to view live traffic.</p></noscript>
+  </main>
+</body>
+</html>
