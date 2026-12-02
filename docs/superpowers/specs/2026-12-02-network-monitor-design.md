@@ -26,3 +26,9 @@ All interface text, comments, and documentation are English. Keep functional lab
 HTTP is read-only with bounded connections, request sizes, deadlines, and queued response memory. Escape text and apply a CSP that excludes external assets. Access has no authentication; the operator controls the bind address and firewall. Capture requires root or CAP_NET_RAW; WireGuard identity queries also require CAP_NET_ADMIN. Offload can bypass capture, and overlapping monitored paths can count packets twice. Do not change the router firewall or offload settings automatically.
 
 Provide a static build, OpenWRT musl SDK cross-compilation instructions, and an optional procd service example. The development environment is not OpenWRT; firmware, bridge behavior, offload, and line-rate performance require target-device validation.
+
+## Resource Hardening
+
+Capture poll errors close the socket. Down interfaces stay closed and are retried after an up transition. Regular metadata files are limited to 4 MiB and 32,768 lines; a refresh scans at most 256 hosts files. Topology queries, WireGuard lookups, and metadata reads share a 250 ms deadline; counter dumps have a separate 250 ms deadline. Netlink I/O is nonblocking, and address discovery uses RTM_GETADDR rather than getifaddrs.
+
+HTTP sends headers and bodies separately. Full snapshots are shared for the current sample and expired after one second, with reference counting to preserve bodies still being sent. Completed JSON buffers are compacted before retention. Retained JSON body data is limited to 32 MiB; serialization workspace and other process/kernel allocations are separate. Accepted TCP sockets use a 64 KiB send-buffer setting.

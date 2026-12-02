@@ -347,17 +347,19 @@ static void append(struct json_buffer *b, const char *format, ...) {
     if (b->failed) return;
     va_list args, copy;
     va_start(args, format); va_copy(copy, args);
-    int n = vsnprintf(NULL, 0, format, copy); va_end(copy);
+    size_t available = b->capacity - b->length;
+    int n = vsnprintf(b->data ? b->data + b->length : NULL, available, format, copy); va_end(copy);
     if (n < 0 || (size_t)n > 32u * 1024u * 1024u - b->length) { b->failed = true; va_end(args); return; }
     size_t need = b->length + (size_t)n + 1;
     if (need > b->capacity) {
         size_t capacity = b->capacity ? b->capacity * 2 : 4096;
         if (capacity < need) capacity = need;
+        if (capacity > 32u * 1024u * 1024u + 1) capacity = 32u * 1024u * 1024u + 1;
         char *data = realloc(b->data, capacity);
         if (!data) { b->failed = true; va_end(args); return; }
         b->data = data; b->capacity = capacity;
+        vsnprintf(b->data + b->length, b->capacity - b->length, format, args);
     }
-    vsnprintf(b->data + b->length, b->capacity - b->length, format, args);
     b->length += (size_t)n; va_end(args);
 }
 
@@ -392,10 +394,15 @@ static void history_json(struct json_buffer *b, const struct history *h, uint64_
     append(b, "]}");
 }
 
+bool monitor_history_reset(const struct monitor *m, uint64_t since, bool incremental) {
+    uint64_t start = m->sequence > HISTORY ? m->sequence - HISTORY : 0;
+    return !incremental || since > m->sequence || since < start || since < m->discontinuity;
+}
+
 char *monitor_json(const struct monitor *m, uint64_t since, bool incremental, size_t *length) {
     struct json_buffer b = {0};
     uint64_t start = m->sequence > HISTORY ? m->sequence - HISTORY : 0;
-    bool reset = !incremental || since > m->sequence || since < start || since < m->discontinuity;
+    bool reset = monitor_history_reset(m, since, incremental);
     if (!reset) start = since;
     append(&b, "{\"started\":%.9f,\"sequence\":%" PRIu64 ",\"history_start\":%" PRIu64 ",\"reset\":%s,\"interval\":%.3f,\"window\":300,\"client_limit_hits\":%" PRIu64 ",\"interfaces\":[",
            m->started, m->sequence, start, reset ? "true" : "false", m->interval, m->client_limit_hits);
@@ -428,6 +435,8 @@ char *monitor_json(const struct monitor *m, uint64_t since, bool incremental, si
     }
     append(&b, "]}");
     if (b.failed) { free(b.data); return NULL; }
-    *length = b.length; return b.data;
+    char *data = realloc(b.data, b.length + 1);
+    if (!data) { free(b.data); return NULL; }
+    *length = b.length; return data;
 }
 

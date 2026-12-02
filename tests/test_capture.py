@@ -113,7 +113,28 @@ for family, address in [(socket.AF_INET, '192.0.2.1'), (socket.AF_INET6, 'fd00:1
     assert {'10.44.0.2', 'fd00:44::2'} <= set(tunnel['addresses']), tunnel
     assert tunnel['interfaces'] == ['wg0'], tunnel
     assert tunnel['peak_up'] > 100000 and tunnel['peak_down'] > 100000, tunnel
-    print('capture: real veth and encrypted WireGuard IPv4/IPv6 upload/download; MAC and peer merges passed')
+    def cpu_ticks():
+        fields = Path(f'/proc/{monitor.pid}/stat').read_text().rsplit(')', 1)[1].split()
+        return int(fields[11]) + int(fields[12])
+    for interface in ['br-main', 'wg0']:
+        run('ip', 'link', 'set', interface, 'down')
+        for _ in range(40):
+            if next(i for i in snapshot()['interfaces'] if i['name'] == interface)['status'] == 'down':
+                break
+            time.sleep(.1)
+        start = cpu_ticks(); time.sleep(.6)
+        assert cpu_ticks() - start < os.sysconf('SC_CLK_TCK') * .3, f'{interface}: capture error spins the CPU'
+        run('ip', 'link', 'set', interface, 'up')
+        for _ in range(40):
+            item = next(i for i in snapshot()['interfaces'] if i['name'] == interface)
+            if item['status'] == 'up' and not item['error']:
+                break
+            time.sleep(.1)
+        else:
+            raise AssertionError(f'{interface}: capture did not recover')
+        start = cpu_ticks(); time.sleep(.6)
+        assert cpu_ticks() - start < os.sysconf('SC_CLK_TCK') * .3, f'{interface}: capture still spins after recovery'
+    print('capture: Ethernet/WireGuard dual-stack accounting and interface down/up recovery passed')
 finally:
     finished.set()
     if 'thread' in locals():

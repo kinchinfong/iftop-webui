@@ -6,7 +6,6 @@
 #include <linux/wireguard.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/time.h>
 #include <unistd.h>
 
 static bool attribute_valid(const struct nlattr *a, size_t remaining) {
@@ -63,30 +62,29 @@ static void wireguard_message(struct monitor *m, unsigned iface, const struct nl
 }
 
 static bool generic_send(int fd, uint16_t family, uint8_t command, uint16_t type,
-                         const void *data, size_t length, bool dump) {
+                         const void *data, size_t length, bool dump, uint32_t sequence, double deadline) {
     _Alignas(8) unsigned char buffer[256] = {0};
     if (length > sizeof(buffer) - NLMSG_HDRLEN - GENL_HDRLEN - NLA_HDRLEN) return false;
     struct nlmsghdr *header = (void *)buffer;
     header->nlmsg_len = (uint32_t)(NLMSG_HDRLEN + GENL_HDRLEN + NLA_ALIGN(NLA_HDRLEN + length));
-    header->nlmsg_type = family; header->nlmsg_flags = NLM_F_REQUEST | (dump ? NLM_F_DUMP : 0); header->nlmsg_seq = 1;
+    header->nlmsg_type = family; header->nlmsg_flags = NLM_F_REQUEST | (dump ? NLM_F_DUMP : 0); header->nlmsg_seq = sequence;
     struct genlmsghdr *generic = NLMSG_DATA(header); generic->cmd = command; generic->version = 1;
     struct nlattr *a = (void *)((unsigned char *)generic + GENL_HDRLEN);
     a->nla_type = type; a->nla_len = (uint16_t)(NLA_HDRLEN + length);
     memcpy((unsigned char *)a + NLA_HDRLEN, data, length);
-    struct sockaddr_nl kernel = { .nl_family = AF_NETLINK };
-    return sendto(fd, buffer, header->nlmsg_len, 0, (struct sockaddr *)&kernel, sizeof(kernel)) >= 0;
+    return netlink_send(fd, buffer, header->nlmsg_len, deadline);
 }
 
-static uint16_t generic_receive(int fd, struct monitor *m, unsigned iface, bool lookup) {
+static uint16_t generic_receive(int fd, struct monitor *m, unsigned iface, bool lookup, uint32_t sequence, double deadline) {
     _Alignas(8) unsigned char buffer[65536];
     uint16_t family = 0;
-    double deadline = monotonic_seconds() + 1;
     while (monotonic_seconds() < deadline) {
-        ssize_t n = recv(fd, buffer, sizeof(buffer), 0);
+        ssize_t n = netlink_receive(fd, buffer, sizeof(buffer), deadline);
         if (n < 0) { if (errno == EINTR) continue; break; }
         if (!n) break;
         int remaining = (int)n;
         for (struct nlmsghdr *h = (void *)buffer; NLMSG_OK(h, remaining); h = NLMSG_NEXT(h, remaining)) {
+            if (h->nlmsg_seq != sequence) continue;
             if (h->nlmsg_type == NLMSG_DONE || h->nlmsg_type == NLMSG_ERROR) return family;
             if (lookup && h->nlmsg_len >= NLMSG_LENGTH(GENL_HDRLEN)) {
                 struct genlmsghdr *generic = NLMSG_DATA(h);
@@ -101,21 +99,19 @@ static uint16_t generic_receive(int fd, struct monitor *m, unsigned iface, bool 
     return family;
 }
 
-void linux_wireguard(struct monitor *m) {
+void linux_wireguard(struct monitor *m, double deadline) {
     bool needed = false;
     for (unsigned j = 0; j < m->interface_count; j++) if (m->interfaces[j].kind == LINK_IP && m->interfaces[j].present) needed = true;
-    if (!needed) return;
-    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_GENERIC);
+    if (!needed || monotonic_seconds() >= deadline) return;
+    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_GENERIC);
     if (fd < 0) return;
-    struct timeval timeout = { .tv_usec = 250000 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-    uint16_t family = 0;
+    uint16_t family = 0; uint32_t sequence = 1;
     if (generic_send(fd, GENL_ID_CTRL, CTRL_CMD_GETFAMILY, CTRL_ATTR_FAMILY_NAME,
-                     WG_GENL_NAME, sizeof(WG_GENL_NAME), false)) family = generic_receive(fd, m, 0, true);
-    if (family) for (unsigned j = 0; j < m->interface_count; j++) {
+                     WG_GENL_NAME, sizeof(WG_GENL_NAME), false, sequence, deadline)) family = generic_receive(fd, m, 0, true, sequence, deadline);
+    if (family) for (unsigned j = 0; j < m->interface_count && monotonic_seconds() < deadline; j++) {
         const struct interface *i = &m->interfaces[j];
         if (i->kind == LINK_IP && i->present && generic_send(fd, family, WG_CMD_GET_DEVICE, WGDEVICE_A_IFINDEX,
-                                                          &i->index, sizeof(i->index), true)) generic_receive(fd, m, j, false);
+                                                          &i->index, sizeof(i->index), true, ++sequence, deadline)) generic_receive(fd, m, j, false, sequence, deadline);
     }
     close(fd);
 }

@@ -14,7 +14,7 @@ A real-time interface and client traffic monitor for OpenWRT x86. Written in C17
 - One-second sampling with rates calculated from actual monotonic elapsed time. Units adapt between Kbps, Mbps, and Gbps using decimal multiples of 1000.
 - Ethernet IPv4/IPv6 addresses merge by MAC; WireGuard addresses merge by peer public key and AllowedIPs.
 - Hostnames come from DHCP/hosts and neighbor metadata, with IP addresses as the fallback.
-- Interfaces recover automatically after being created, disconnected, or recreated. PPP/PPPoE interfaces without clients show interface totals only.
+- Interfaces recover automatically after being created, disconnected, or recreated. Capture errors close the socket, and interfaces that are down are not reopened until they are up. PPP/PPPoE interfaces without clients show interface totals only.
 
 ## Build a Standalone Binary
 
@@ -93,15 +93,16 @@ logread -e iftop-webui
 - A MAC appearing on multiple monitored interfaces occupies one row listing those interfaces. **Avoid monitoring overlapping paths**, such as `br-lan` and its member ports, because packets can be counted more than once. Packets observed across routed interfaces can also be duplicated.
 - WireGuard IPv4/IPv6 AllowedIPs merge by peer public key. An entire subnet behind a peer counts toward that peer; tunnel packets alone cannot identify its downstream devices. A tunnel configured only with default routes/AllowedIPs does not classify every Internet endpoint as a client.
 - Ordinary TUN interfaces without MAC metadata, unavailable WireGuard configuration, or addresses that cannot be linked through DHCP/neighbors are identified by interface and IP. The monitor does not guess device identities. Different randomized MAC addresses also cannot be reliably merged.
-- Hostname sources are `/etc/hosts`, hosts files under `/tmp/hosts/` including odhcpd, `/tmp/dhcp.leases`, and `/var/dhcp.leases`. Supports dnsmasq IPv4 leases and IPv6 DUID-LL/DUID-LLT values from which a MAC can be extracted. Metadata refreshes about every 10 seconds. No external DNS lookups are made, and matching hostnames alone do not merge devices. Client-supplied Unicode hostnames are preserved.
+- Hostname sources are `/etc/hosts`, hosts files under `/tmp/hosts/` including odhcpd, `/tmp/dhcp.leases`, and `/var/dhcp.leases`. Supports dnsmasq IPv4 leases and IPv6 DUID-LL/DUID-LLT values from which a MAC can be extracted. Metadata refreshes about every 10 seconds. Only regular metadata files up to 4 MiB are accepted, with at most 32,768 lines per file and 256 hosts files per refresh. FIFOs and device files are skipped. No external DNS lookups are made, and matching hostnames alone do not merge devices. Client-supplied Unicode hostnames are preserved.
 - Capture retains the first 128 bytes of each packet header using an AF_PACKET/TPACKET_V2 mmap ring. Promiscuous mode is not enabled, and offload settings are not changed. Traffic switched entirely in hardware, hardware/software flow offload, GRO/GSO, and some bridge paths can make client totals incomplete. **For complete client accounting, disable the relevant offload features on the target and verify the results.** The dashboard reports kernel capture drops; traffic bypassing capture is not included in that drop count.
 - All history is in memory and is cleared on restart. Supports up to 2048 clients, 300 samples per client, and 16 displayed addresses per client. The address display limit does not prevent further packets from being accounted by MAC/peer. Clients with no traffic or neighbor-table observations expire after about five minutes.
-- Five-minute peaks expire even after long process pauses. The dashboard restores history after brief disconnections. HTTP accepts GET only and limits connections, request sizes, deadlines, and queued response memory.
+- Five-minute peaks expire even after long process pauses. The dashboard restores history after brief disconnections. HTTP accepts GET only and limits connections, request sizes, deadlines, and retained JSON bodies. Headers and bodies are sent separately; static assets are not copied, and concurrent full requests share a compact snapshot for the current sample. Cached and in-flight JSON bodies share a 32 MiB budget; serialization workspace, allocator overhead, capture rings, and monitor state are additional memory. Accepted sockets use a 64 KiB send-buffer setting (Linux accounts up to twice that value).
+- Topology queries and metadata reads share a 250 ms refresh deadline; interface counters have a separate 250 ms query deadline. Netlink uses nonblocking send/receive and deadline-based polling, including WireGuard queries. Local addresses are read through RTM_GETADDR instead of getifaddrs. These are application time limits, not a guarantee against a stalled filesystem or kernel driver.
 
 ## Validation
 
 ```sh
-make test       # C accounting tests, Node browser-data tests, and real HTTP tests.
+make test       # C accounting/Linux/HTTP tests, browser-data tests, and real HTTP tests.
 make sanitize   # AddressSanitizer and UBSan, including real HTTP requests.
 ```
 
@@ -113,7 +114,7 @@ The test host also needs Node.js and Python 3. HTTP tests do not require root. W
 make test-capture
 ```
 
-The test creates disposable virtual Ethernet and encrypted WireGuard peers, sends IPv4/IPv6 traffic, and verifies AF_PACKET capture, directions, address merging, and interface counters without modifying the host network. Firmware, switching hardware, flow offload, and line-rate performance still require validation on the target device.
+The test creates disposable virtual Ethernet and encrypted WireGuard peers, sends IPv4/IPv6 traffic, and verifies AF_PACKET capture, directions, address merging, interface counters, and recovery after Ethernet/WireGuard interfaces go down and up without modifying the host network. Firmware, switching hardware, flow offload, and line-rate performance still require validation on the target device.
 
 ## Source Layout
 

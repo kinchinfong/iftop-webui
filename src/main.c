@@ -76,14 +76,14 @@ int main(int argc, char **argv) {
             descriptors[1 + j] = (struct pollfd){ .fd = runtime.captures[j].fd, .events = POLLIN };
         for (unsigned j = 0; j < HTTP_CONNECTIONS; j++)
             descriptors[1 + MAX_INTERFACES + j] = (struct pollfd){ .fd = server.connections[j].fd,
-                .events = server.connections[j].response ? POLLOUT : POLLIN };
+                .events = server.connections[j].header_length ? POLLOUT : POLLIN };
         double now = monotonic_seconds();
         int timeout = next_sample > now ? (int)((next_sample - now) * 1000) + 1 : 0;
         int ready = poll(descriptors, 1 + MAX_INTERFACES + HTTP_CONNECTIONS, timeout);
         if (ready < 0) { if (errno == EINTR) continue; perror("poll"); result = 1; break; }
         now = monotonic_seconds(); m->now = now;
         for (unsigned j = 0; j < m->interface_count; j++)
-            if (descriptors[1 + j].revents & POLLIN) linux_capture(&runtime, m, j);
+            if (descriptors[1 + j].revents) linux_capture(&runtime, m, j, descriptors[1 + j].revents);
         now = monotonic_seconds();
         if (now >= next_sample) {
             linux_counters(&runtime, m); monitor_sample(m, now); next_sample = now + 1;

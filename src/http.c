@@ -11,13 +11,27 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #define MAX_QUEUED_BYTES (32u * 1024u * 1024u)
 
+struct http_payload { unsigned references; size_t length; char *data; };
+
+static void payload_release(struct http_server *server, struct http_payload *payload) {
+    if (payload && !--payload->references) {
+        server->queued_bytes -= payload->length;
+        free(payload->data); free(payload);
+    }
+}
+
+static void snapshot_clear(struct http_server *server) {
+    payload_release(server, server->snapshot); server->snapshot = NULL;
+}
+
 static void connection_close(struct http_server *server, struct http_connection *c) {
     if (c->fd >= 0) close(c->fd);
-    if (c->response) { server->queued_bytes -= c->response_length; free(c->response); }
+    payload_release(server, c->payload);
     memset(c, 0, sizeof(*c)); c->fd = -1;
 }
 
@@ -51,27 +65,23 @@ void http_accept(struct http_server *server, double now) {
         unsigned j;
         for (j = 0; j < HTTP_CONNECTIONS; j++) if (server->connections[j].fd < 0) break;
         if (j == HTTP_CONNECTIONS) { close(fd); continue; }
+        int send_buffer = 64 * 1024;
+        if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &send_buffer, sizeof(send_buffer)) < 0) { close(fd); continue; }
         server->connections[j].fd = fd; server->connections[j].deadline = now + 5;
     }
 }
 
 static void respond(struct http_server *server, struct http_connection *c, unsigned status,
                     const char *reason, const char *type, const void *body, size_t body_length) {
-    char header[1024];
-    int n = snprintf(header, sizeof(header),
+    int n = snprintf(c->header, sizeof(c->header),
         "HTTP/1.1 %u %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
         "Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
         "Referrer-Policy: no-referrer\r\n"
         "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; "
         "img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\n"
         "%s\r\n", status, reason, type, body_length, status == 405 ? "Allow: GET\r\n" : "");
-    if (n < 0 || (size_t)n >= sizeof(header) || body_length > MAX_QUEUED_BYTES - (size_t)n ||
-        server->queued_bytes > MAX_QUEUED_BYTES - (size_t)n - body_length) { connection_close(server, c); return; }
-    size_t length = (size_t)n + body_length;
-    c->response = malloc(length);
-    if (!c->response) { connection_close(server, c); return; }
-    memcpy(c->response, header, (size_t)n); memcpy(c->response + n, body, body_length);
-    c->response_length = length; server->queued_bytes += length;
+    if (n < 0 || (size_t)n >= sizeof(c->header)) { connection_close(server, c); return; }
+    c->header_length = (size_t)n; c->response = body; c->response_length = body_length;
 }
 
 static void error_response(struct http_server *server, struct http_connection *c, unsigned status, const char *reason) {
@@ -103,10 +113,30 @@ static void request_response(struct http_server *server, struct http_connection 
                 since = since * 10 + (unsigned)(*p - '0');
             }
         }
-        if (server->queued_bytes > MAX_QUEUED_BYTES / 2) { error_response(server, c, 503, "Service Unavailable"); return; }
-        size_t length; char *json = monitor_json(m, since, incremental, &length);
-        if (!json) error_response(server, c, 503, "Service Unavailable");
-        else { respond(server, c, 200, "OK", "application/json; charset=utf-8", json, length); free(json); }
+        if (server->snapshot && (server->snapshot_sequence != m->sequence ||
+            server->snapshot_discontinuity != m->discontinuity || m->now >= server->snapshot_deadline)) snapshot_clear(server);
+        bool full = monitor_history_reset(m, since, incremental);
+        struct http_payload *payload = full ? server->snapshot : NULL;
+        if (payload) payload->references++;
+        else {
+            if (server->queued_bytes > MAX_QUEUED_BYTES / 2) { error_response(server, c, 503, "Service Unavailable"); return; }
+            size_t length; char *json = monitor_json(m, since, incremental, &length);
+            if (!json) { error_response(server, c, 503, "Service Unavailable"); return; }
+            if (length > MAX_QUEUED_BYTES - server->queued_bytes) {
+                free(json); error_response(server, c, 503, "Service Unavailable"); return;
+            }
+            payload = malloc(sizeof(*payload));
+            if (!payload) { free(json); error_response(server, c, 503, "Service Unavailable"); return; }
+            *payload = (struct http_payload){.references=1, .length=length, .data=json};
+            server->queued_bytes += length;
+            if (full) {
+                server->snapshot = payload; payload->references++;
+                server->snapshot_sequence = m->sequence; server->snapshot_discontinuity = m->discontinuity;
+                server->snapshot_deadline = m->now + 1;
+            }
+        }
+        c->payload = payload;
+        respond(server, c, 200, "OK", "application/json; charset=utf-8", payload->data, payload->length);
     } else if (!strncmp(path, "/api/stats?", 11)) error_response(server, c, 400, "Bad Request");
     else error_response(server, c, 404, "Not Found");
 }
@@ -115,7 +145,7 @@ void http_step(struct http_server *server, unsigned slot, short events, const st
     struct http_connection *c = &server->connections[slot];
     if (c->fd < 0) return;
     if (events & (POLLERR | POLLNVAL)) { connection_close(server, c); return; }
-    if (!c->response && (events & POLLIN)) {
+    if (!c->header_length && (events & POLLIN)) {
         for (;;) {
             ssize_t n = recv(c->fd, c->request + c->received, sizeof(c->request) - 1 - c->received, 0);
             if (!n) { connection_close(server, c); return; }
@@ -130,21 +160,30 @@ void http_step(struct http_server *server, unsigned slot, short events, const st
             if (c->received == sizeof(c->request) - 1) { error_response(server, c, 431, "Request Header Fields Too Large"); break; }
         }
     }
-    if (c->fd >= 0 && c->response && (events & (POLLIN | POLLOUT))) {
-        ssize_t n = send(c->fd, c->response + c->sent, c->response_length - c->sent, MSG_NOSIGNAL);
+    if (c->fd >= 0 && c->header_length && (events & (POLLIN | POLLOUT))) {
+        size_t header_sent = c->sent < c->header_length ? c->sent : c->header_length;
+        size_t body_sent = c->sent - header_sent;
+        struct iovec parts[2] = {
+            {.iov_base=c->header + header_sent, .iov_len=c->header_length - header_sent},
+            {.iov_base=c->response ? (void *)(c->response + body_sent) : NULL, .iov_len=c->response_length - body_sent}
+        };
+        struct msghdr message = {.msg_iov=parts, .msg_iovlen=2};
+        ssize_t n = sendmsg(c->fd, &message, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (n > 0) c->sent += (size_t)n;
         else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) { connection_close(server, c); return; }
-        if (c->sent == c->response_length) connection_close(server, c);
+        if (c->sent == c->header_length + c->response_length) connection_close(server, c);
     }
     if (c->fd >= 0 && (events & POLLHUP)) connection_close(server, c);
 }
 
 void http_expire(struct http_server *server, double now) {
+    if (server->snapshot && now >= server->snapshot_deadline) snapshot_clear(server);
     for (unsigned j = 0; j < HTTP_CONNECTIONS; j++)
         if (server->connections[j].fd >= 0 && now >= server->connections[j].deadline) connection_close(server, &server->connections[j]);
 }
 
 void http_close(struct http_server *server) {
     for (unsigned j = 0; j < HTTP_CONNECTIONS; j++) connection_close(server, &server->connections[j]);
+    snapshot_clear(server);
     if (server->fd >= 0) close(server->fd);
 }

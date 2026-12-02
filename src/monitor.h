@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 #include <net/if.h>
 #include <netinet/in.h>
 
@@ -80,6 +81,7 @@ void monitor_counters(struct monitor *m, unsigned iface, uint64_t rx, uint64_t t
 void monitor_packet(struct monitor *m, unsigned iface, const unsigned char *data,
                     size_t length, size_t wire_length, bool outgoing);
 void monitor_sample(struct monitor *m, double now);
+bool monitor_history_reset(const struct monitor *m, uint64_t since, bool incremental);
 char *monitor_json(const struct monitor *m, uint64_t since, bool incremental, size_t *length);
 
 struct capture {
@@ -89,23 +91,36 @@ struct capture {
     unsigned frame, frame_count, frame_size;
 };
 struct linux_runtime { struct capture captures[MAX_INTERFACES]; double last_refresh; };
-void linux_wireguard(struct monitor *m);
+bool netlink_send(int fd, const void *data, size_t length, double deadline);
+ssize_t netlink_receive(int fd, void *data, size_t length, double deadline);
+void linux_wireguard(struct monitor *m, double deadline);
 void linux_init(struct linux_runtime *runtime);
 void linux_refresh(struct linux_runtime *runtime, struct monitor *m, double now);
 void linux_counters(struct linux_runtime *runtime, struct monitor *m);
-void linux_capture(struct linux_runtime *runtime, struct monitor *m, unsigned iface);
+void linux_capture(struct linux_runtime *runtime, struct monitor *m, unsigned iface, short events);
 void linux_close(struct linux_runtime *runtime);
 double monotonic_seconds(void);
 
 #define HTTP_CONNECTIONS 32
+struct http_payload;
 struct http_connection {
     int fd;
     double deadline;
     char request[4096];
     size_t received, sent, response_length;
-    char *response;
+    char header[1024];
+    size_t header_length;
+    const unsigned char *response;
+    struct http_payload *payload;
 };
-struct http_server { int fd; size_t queued_bytes; struct http_connection connections[HTTP_CONNECTIONS]; };
+struct http_server {
+    int fd;
+    size_t queued_bytes;
+    struct http_payload *snapshot;
+    uint64_t snapshot_sequence, snapshot_discontinuity;
+    double snapshot_deadline;
+    struct http_connection connections[HTTP_CONNECTIONS];
+};
 int http_open(struct http_server *server, const char *bind_address, unsigned port);
 void http_accept(struct http_server *server, double now);
 void http_step(struct http_server *server, unsigned slot, short events, const struct monitor *m);

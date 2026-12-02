@@ -3,7 +3,8 @@
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
-#include <ifaddrs.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <linux/filter.h>
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
@@ -16,7 +17,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
-#include <sys/time.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -81,9 +82,15 @@ fail: {
     return false;
 }}
 
-void linux_capture(struct linux_runtime *runtime, struct monitor *m, unsigned iface) {
+void linux_capture(struct linux_runtime *runtime, struct monitor *m, unsigned iface, short events) {
     struct capture *c = &runtime->captures[iface];
     if (c->fd < 0 || !c->ring) return;
+    if (events & (POLLERR | POLLHUP | POLLNVAL)) {
+        capture_close(c); runtime->last_refresh = -10;
+        snprintf(m->interfaces[iface].error, sizeof(m->interfaces[iface].error), "capture interrupted; retrying");
+        return;
+    }
+    if (!(events & POLLIN)) return;
     /* A bounded batch keeps HTTP and the one-second sampler responsive under load. */
     for (unsigned batch = 0; batch < 4096; batch++) {
         struct tpacket2_hdr *h = (void *)((unsigned char *)c->ring + (size_t)c->frame * c->frame_size);
@@ -99,7 +106,7 @@ void linux_capture(struct linux_runtime *runtime, struct monitor *m, unsigned if
 }
 
 static bool netlink_dump(struct monitor *m, unsigned short type,
-                         void (*callback)(struct monitor *, struct nlmsghdr *));
+                         void (*callback)(struct monitor *, struct nlmsghdr *), double deadline);
 
 static void counter_message(struct monitor *m, struct nlmsghdr *header) {
     if (header->nlmsg_type != RTM_NEWLINK || header->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg))) return;
@@ -128,18 +135,19 @@ static void counter_message(struct monitor *m, struct nlmsghdr *header) {
 }
 
 void linux_counters(struct linux_runtime *runtime, struct monitor *m) {
-    unsigned previous[MAX_INTERFACES];
+    unsigned previous[MAX_INTERFACES]; bool running[MAX_INTERFACES];
     for (unsigned j = 0; j < m->interface_count; j++) {
-        previous[j] = m->interfaces[j].index; m->interfaces[j].counter_seen = false;
+        previous[j] = m->interfaces[j].index; running[j] = m->interfaces[j].running;
+        m->interfaces[j].counter_seen = false;
     }
-    bool complete = netlink_dump(m, RTM_GETLINK, counter_message);
+    bool complete = netlink_dump(m, RTM_GETLINK, counter_message, monotonic_seconds() + .25);
     for (unsigned j = 0; j < m->interface_count; j++) {
         struct interface *i = &m->interfaces[j];
         if (!i->counter_seen) {
             monitor_counters(m, j, 0, 0, false);
             if (complete) { i->present = i->running = false; i->index = 0; }
         }
-        if (previous[j] != i->index) {
+        if (previous[j] != i->index || running[j] != i->running) {
             capture_close(&runtime->captures[j]); runtime->last_refresh = -10;
         }
         if (runtime->captures[j].fd >= 0) {
@@ -162,11 +170,24 @@ static bool duid_mac(const char *duid, unsigned char mac[6]) {
     return mac_parse(text, mac);
 }
 
-static void read_leases(struct monitor *m, const char *path) {
-    FILE *f = fopen(path, "r");
+static FILE *metadata_file(const char *path, double deadline) {
+    if (monotonic_seconds() >= deadline) return NULL;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
+    if (fd < 0) return NULL;
+    struct stat info;
+    if (fstat(fd, &info) < 0 || !S_ISREG(info.st_mode) || info.st_size > 4 * 1024 * 1024) {
+        close(fd); return NULL;
+    }
+    FILE *file = fdopen(fd, "r");
+    if (!file) close(fd);
+    return file;
+}
+
+static void read_leases(struct monitor *m, const char *path, double deadline) {
+    FILE *f = metadata_file(path, deadline);
     if (!f) return;
     char line[1024];
-    while (fgets(line, sizeof(line), f)) {
+    for (unsigned lines = 0; lines < 32768 && monotonic_seconds() < deadline && fgets(line, sizeof(line), f); lines++) {
         unsigned long long expiry;
         char id[128], address[64], name[128], clientid[256] = "";
         int fields = sscanf(line, "%llu %127s %63s %127s %255s", &expiry, id, address, name, clientid);
@@ -178,11 +199,11 @@ static void read_leases(struct monitor *m, const char *path) {
     fclose(f);
 }
 
-static void read_hosts(struct monitor *m, const char *path) {
-    FILE *f = fopen(path, "r");
+static void read_hosts(struct monitor *m, const char *path, double deadline) {
+    FILE *f = metadata_file(path, deadline);
     if (!f) return;
     char line[1024], address[64], hostname[128];
-    while (fgets(line, sizeof(line), f)) {
+    for (unsigned lines = 0; lines < 32768 && monotonic_seconds() < deadline && fgets(line, sizeof(line), f); lines++) {
         char *comment = strchr(line, '#'); if (comment) *comment = '\0';
         struct ip_address ip;
         if (sscanf(line, "%63s %127s", address, hostname) == 2 && ip_parse(&ip, address))
@@ -191,21 +212,21 @@ static void read_hosts(struct monitor *m, const char *path) {
     fclose(f);
 }
 
-static void host_metadata(struct monitor *m) {
-    read_hosts(m, "/etc/hosts");
+static void host_metadata(struct monitor *m, double deadline) {
+    read_hosts(m, "/etc/hosts", deadline);
     DIR *directory = opendir("/tmp/hosts");
     if (directory) {
         struct dirent *entry;
         unsigned files = 0;
-        while ((entry = readdir(directory)) && files < 256) {
+        while (files < 256 && monotonic_seconds() < deadline && (entry = readdir(directory))) {
             if (entry->d_name[0] == '.') continue;
             char path[512]; snprintf(path, sizeof(path), "/tmp/hosts/%s", entry->d_name);
-            read_hosts(m, path); files++;
+            read_hosts(m, path, deadline); files++;
         }
         closedir(directory);
     }
-    read_leases(m, "/tmp/dhcp.leases");
-    read_leases(m, "/var/dhcp.leases");
+    read_leases(m, "/tmp/dhcp.leases", deadline);
+    read_leases(m, "/var/dhcp.leases", deadline);
 }
 
 static void route_message(struct monitor *m, struct nlmsghdr *header) {
@@ -246,24 +267,56 @@ static void neighbor_message(struct monitor *m, struct nlmsghdr *header) {
     if (has_ip) monitor_neighbor(m, (unsigned)slot, &ip, has_mac ? mac : NULL);
 }
 
-static bool netlink_dump(struct monitor *m, unsigned short type, void (*callback)(struct monitor *, struct nlmsghdr *)) {
-    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+static bool netlink_wait(int fd, short events, double deadline) {
+    for (;;) {
+        double remaining = deadline - monotonic_seconds();
+        if (remaining <= 0) { errno = ETIMEDOUT; return false; }
+        struct pollfd descriptor = {.fd=fd, .events=events};
+        int ready = poll(&descriptor, 1, (int)(remaining * 1000) + 1);
+        if (ready > 0) {
+            if (descriptor.revents & events) return true;
+            errno = EIO; return false;
+        }
+        if (!ready) { errno = ETIMEDOUT; return false; }
+        if (errno != EINTR) return false;
+    }
+}
+
+bool netlink_send(int fd, const void *data, size_t length, double deadline) {
+    struct sockaddr_nl kernel = {.nl_family=AF_NETLINK};
+    while (monotonic_seconds() < deadline) {
+        ssize_t n = sendto(fd, data, length, MSG_DONTWAIT, (struct sockaddr *)&kernel, sizeof(kernel));
+        if (n >= 0) { if ((size_t)n == length) return true; errno = EIO; return false; }
+        if (errno == EINTR) continue;
+        if ((errno != EAGAIN && errno != EWOULDBLOCK) || !netlink_wait(fd, POLLOUT, deadline)) return false;
+    }
+    errno = ETIMEDOUT; return false;
+}
+
+ssize_t netlink_receive(int fd, void *data, size_t length, double deadline) {
+    while (monotonic_seconds() < deadline) {
+        ssize_t n = recv(fd, data, length, MSG_DONTWAIT | MSG_TRUNC);
+        if (n >= 0) { if ((size_t)n <= length) return n; errno = EMSGSIZE; return -1; }
+        if (errno == EINTR) continue;
+        if ((errno != EAGAIN && errno != EWOULDBLOCK) || !netlink_wait(fd, POLLIN, deadline)) return -1;
+    }
+    errno = ETIMEDOUT; return -1;
+}
+
+static bool netlink_dump(struct monitor *m, unsigned short type, void (*callback)(struct monitor *, struct nlmsghdr *), double deadline) {
+    if (monotonic_seconds() >= deadline) return false;
+    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_ROUTE);
     if (fd < 0) return false;
-    struct timeval timeout = { .tv_usec = 250000 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-    struct { struct nlmsghdr header; struct rtmsg message; } request = {
-        .header = { .nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg)), .nlmsg_type = type,
+    struct { struct nlmsghdr header; struct ifinfomsg message; } request = {
+        .header = { .nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg)), .nlmsg_type = type,
                     .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP, .nlmsg_seq = 1 },
-        .message = { .rtm_family = AF_UNSPEC }
+        .message = { .ifi_family = AF_UNSPEC }
     };
-    struct sockaddr_nl kernel = { .nl_family = AF_NETLINK };
-    if (sendto(fd, &request, request.header.nlmsg_len, 0, (struct sockaddr *)&kernel, sizeof(kernel)) < 0) { close(fd); return false; }
-    double deadline = monotonic_seconds() + 1;
+    if (!netlink_send(fd, &request, request.header.nlmsg_len, deadline)) { close(fd); return false; }
     _Alignas(8) char buffer[65536];
     while (monotonic_seconds() < deadline) {
-        ssize_t received = recv(fd, buffer, sizeof(buffer), 0);
-        if (received < 0) { if (errno == EINTR) continue; break; }
-        if (!received) break;
+        ssize_t received = netlink_receive(fd, buffer, sizeof(buffer), deadline);
+        if (received <= 0) break;
         int remaining = (int)received;
         for (struct nlmsghdr *h = (void *)buffer; NLMSG_OK(h, remaining); h = NLMSG_NEXT(h, remaining)) {
             if (h->nlmsg_type == NLMSG_DONE) { close(fd); return !(h->nlmsg_flags & NLM_F_DUMP_INTR); }
@@ -274,29 +327,28 @@ static bool netlink_dump(struct monitor *m, unsigned short type, void (*callback
     close(fd); return false;
 }
 
-static void local_addresses(struct monitor *m) {
-    struct ifaddrs *addresses = NULL;
-    if (getifaddrs(&addresses) < 0) return;
-    for (struct ifaddrs *a = addresses; a; a = a->ifa_next) {
-        if (!a->ifa_addr || (a->ifa_addr->sa_family != AF_INET && a->ifa_addr->sa_family != AF_INET6)) continue;
-        struct ip_address ip = { .family = a->ifa_addr->sa_family };
-        if (ip.family == AF_INET) memcpy(ip.bytes, &((struct sockaddr_in *)a->ifa_addr)->sin_addr, 4);
-        else memcpy(ip.bytes, &((struct sockaddr_in6 *)a->ifa_addr)->sin6_addr, 16);
-        if (m->local_count < MAX_LOCAL_IPS) m->local_ips[m->local_count++] = ip;
-        if (!a->ifa_netmask) continue;
-        int slot = -1;
-        for (unsigned j = 0; j < m->interface_count; j++) if (!strcmp(a->ifa_name, m->interfaces[j].name)) slot = (int)j;
-        if (slot < 0) continue;
-        const unsigned char *mask = ip.family == AF_INET ? (const void *)&((struct sockaddr_in *)a->ifa_netmask)->sin_addr :
-                                                         (const void *)&((struct sockaddr_in6 *)a->ifa_netmask)->sin6_addr;
-        unsigned prefix = 0, bytes = ip.family == AF_INET ? 4 : 16;
-        for (unsigned j = 0; j < bytes; j++) {
-            for (unsigned bit = 0; bit < 8; bit++) if (mask[j] & (128u >> bit)) prefix++;
-            ip.bytes[j] &= mask[j];
+static void address_message(struct monitor *m, struct nlmsghdr *header) {
+    if (header->nlmsg_type != RTM_NEWADDR || header->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifaddrmsg))) return;
+    struct ifaddrmsg *address = NLMSG_DATA(header);
+    if (address->ifa_family != AF_INET && address->ifa_family != AF_INET6) return;
+    struct ip_address ip = {.family=address->ifa_family};
+    size_t bytes = ip.family == AF_INET ? 4 : 16;
+    bool found = false, local = false;
+    int length = IFA_PAYLOAD(header);
+    for (struct rtattr *a = IFA_RTA(address); RTA_OK(a, length); a = RTA_NEXT(a, length)) {
+        if (RTA_PAYLOAD(a) < bytes) continue;
+        if (a->rta_type == IFA_LOCAL || (a->rta_type == IFA_ADDRESS && !local)) {
+            memcpy(ip.bytes, RTA_DATA(a), bytes); found = true;
+            if (a->rta_type == IFA_LOCAL) local = true;
         }
-        char text[INET6_ADDRSTRLEN]; monitor_add_route(m, (unsigned)slot, ip_format(&ip, text), prefix);
     }
-    freeifaddrs(addresses);
+    if (!found) return;
+    if (m->local_count < MAX_LOCAL_IPS) m->local_ips[m->local_count++] = ip;
+    int slot = interface_slot(m, address->ifa_index);
+    if (slot >= 0) {
+        char text[INET6_ADDRSTRLEN];
+        monitor_add_route(m, (unsigned)slot, ip_format(&ip, text), address->ifa_prefixlen);
+    }
 }
 
 void linux_refresh(struct linux_runtime *runtime, struct monitor *m, double now) {
@@ -317,17 +369,21 @@ void linux_refresh(struct linux_runtime *runtime, struct monitor *m, double now)
                       (type == ARPHRD_NONE || type == ARPHRD_RAWIP || type == ARPHRD_TUNNEL || type == ARPHRD_TUNNEL6 || type == ARPHRD_SIT) ? LINK_IP : LINK_NONE;
             memcpy(i->mac, request.ifr_hwaddr.sa_data, 6);
         }
-        if (i->kind != LINK_NONE && runtime->captures[j].fd < 0) capture_open(&runtime->captures[j], i);
+        if (!i->running) {
+            capture_close(&runtime->captures[j]);
+            snprintf(i->error, sizeof(i->error), "interface is down");
+        } else if (i->kind != LINK_NONE && runtime->captures[j].fd < 0) capture_open(&runtime->captures[j], i);
         else if (i->kind == LINK_NONE) i->error[0] = '\0';
     }
     if (fd >= 0) close(fd);
     m->route_count = m->local_count = 0;
     memset(m->metadata, 0, sizeof(m->metadata));
-    local_addresses(m);
-    netlink_dump(m, RTM_GETROUTE, route_message);
-    linux_wireguard(m);
-    host_metadata(m);
-    netlink_dump(m, RTM_GETNEIGH, neighbor_message);
+    double deadline = monotonic_seconds() + .25;
+    netlink_dump(m, RTM_GETADDR, address_message, deadline);
+    netlink_dump(m, RTM_GETROUTE, route_message, deadline);
+    linux_wireguard(m, deadline);
+    host_metadata(m, deadline);
+    netlink_dump(m, RTM_GETNEIGH, neighbor_message, deadline);
 }
 
 void linux_close(struct linux_runtime *runtime) {
