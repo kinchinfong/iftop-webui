@@ -2,6 +2,14 @@
 
 A real-time interface and client traffic monitor for OpenWRT x86. Written in C17, with HTML, JavaScript, and CSS embedded in the executable. No CDN, authentication, libpcap, uhttpd, or Node.js is required on the target.
 
+**Interface traffic overview**
+
+![Interface traffic overview showing live upload/download rates, five-minute trends, and peak rates](docs/images/interface-traffic-overview.png)
+
+**Client traffic details**
+
+![Client traffic details showing hostnames/IPs, interfaces, upload/download rates, and five-minute trends](docs/images/client-traffic-details.png)
+
 - Separate interface and client tables with fixed column widths, upload/download rates, five-minute sparklines, and rolling peaks. Clients use natural hostname/IP order, independent of traffic rates. Long names are truncated; hover to see the full value.
 - One-second sampling with rates calculated from actual monotonic elapsed time. Units adapt between Kbps, Mbps, and Gbps using decimal multiples of 1000.
 - Ethernet IPv4/IPv6 addresses merge by MAC; WireGuard addresses merge by peer public key and AllowedIPs.
