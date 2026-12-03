@@ -36,8 +36,8 @@ build/test-linux: tests/test_linux.c src/linux.c src/wireguard.c src/monitor.c s
 test-linux: build/test-linux
 	./build/test-linux
 
-build/test-http: tests/test_http.c src/http.c src/monitor.c $(HEADERS)
-	$(CC) $(CPPFLAGS) $(CFLAGS) tests/test_http.c src/monitor.c $(LDFLAGS) $(LDLIBS) -o $@
+build/test-http: tests/test_http.c src/http.c src/linux.c src/wireguard.c src/monitor.c $(HEADERS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/test_http.c src/linux.c src/wireguard.c src/monitor.c $(LDFLAGS) $(LDLIBS) -o $@
 
 test-http-core: build/test-http
 	./build/test-http
@@ -55,7 +55,7 @@ sanitize: build/assets.h
 	./build/test-monitor-sanitize
 	$(CC) $(CPPFLAGS) -std=c17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_linux.c src/monitor.c -o build/test-linux-sanitize
 	./build/test-linux-sanitize
-	$(CC) $(CPPFLAGS) -std=c17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_http.c src/monitor.c -o build/test-http-sanitize
+	$(CC) $(CPPFLAGS) -std=c17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_http.c src/linux.c src/wireguard.c src/monitor.c -o build/test-http-sanitize
 	./build/test-http-sanitize
 	$(CC) $(CPPFLAGS) -std=c17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer $(SOURCES) -o build/iftop-webui-sanitize
 	MONITOR_BINARY=build/iftop-webui-sanitize $(PYTHON) tests/test_runtime.py

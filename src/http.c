@@ -88,7 +88,7 @@ static void error_response(struct http_server *server, struct http_connection *c
     respond(server, c, status, reason, "text/plain; charset=utf-8", reason, strlen(reason));
 }
 
-static void request_response(struct http_server *server, struct http_connection *c, const struct monitor *m) {
+static void request_response(struct http_server *server, struct http_connection *c, struct monitor *m, struct linux_runtime *runtime) {
     char *end = strstr(c->request, "\r\n");
     if (!end) { error_response(server, c, 400, "Bad Request"); return; }
     *end = '\0';
@@ -97,7 +97,17 @@ static void request_response(struct http_server *server, struct http_connection 
         c->request[consumed] || (strcmp(version, "HTTP/1.1") && strcmp(version, "HTTP/1.0"))) {
         error_response(server, c, 400, "Bad Request"); return;
     }
-    if (strcmp(method, "GET")) { error_response(server, c, 405, "Method Not Allowed"); return; }
+    bool reset_drops = !strcmp(method, "POST") && !strcmp(path, "/api/drops/reset");
+    if (strcmp(method, "GET") && !reset_drops) { error_response(server, c, 405, "Method Not Allowed"); return; }
+    if (reset_drops) {
+        /* A custom header prevents cross-origin forms from clearing counters. */
+        const char *header = strcasestr(end + 1, "\nX-Requested-With: iftop-webui\r\n");
+        const char *body = strstr(end + 1, "\r\n\r\n");
+        if (!header || !body || header >= body) { error_response(server, c, 403, "Forbidden"); return; }
+        if (!linux_reset_drops(runtime, m)) { error_response(server, c, 500, "Internal Server Error"); return; }
+        snapshot_clear(server);
+        strcpy(path, "/api/stats");
+    }
     if (!strcmp(path, "/")) respond(server, c, 200, "OK", "text/html; charset=utf-8", index_html, sizeof(index_html));
     else if (!strcmp(path, "/style.css")) respond(server, c, 200, "OK", "text/css; charset=utf-8", style_css, sizeof(style_css));
     else if (!strcmp(path, "/app.js")) respond(server, c, 200, "OK", "application/javascript; charset=utf-8", app_js, sizeof(app_js));
@@ -141,7 +151,7 @@ static void request_response(struct http_server *server, struct http_connection 
     else error_response(server, c, 404, "Not Found");
 }
 
-void http_step(struct http_server *server, unsigned slot, short events, const struct monitor *m) {
+void http_step(struct http_server *server, unsigned slot, short events, struct monitor *m, struct linux_runtime *runtime) {
     struct http_connection *c = &server->connections[slot];
     if (c->fd < 0) return;
     if (events & (POLLERR | POLLNVAL)) { connection_close(server, c); return; }
@@ -156,7 +166,7 @@ void http_step(struct http_server *server, unsigned slot, short events, const st
             }
             c->received += (size_t)n; c->request[c->received] = '\0';
             if (memchr(c->request, '\0', c->received)) { error_response(server, c, 400, "Bad Request"); break; }
-            if (strstr(c->request, "\r\n\r\n")) { request_response(server, c, m); break; }
+            if (strstr(c->request, "\r\n\r\n")) { request_response(server, c, m, runtime); break; }
             if (c->received == sizeof(c->request) - 1) { error_response(server, c, 431, "Request Header Fields Too Large"); break; }
         }
     }

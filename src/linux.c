@@ -157,6 +157,17 @@ void linux_counters(struct linux_runtime *runtime, struct monitor *m) {
     }
 }
 
+bool linux_reset_drops(struct linux_runtime *runtime, struct monitor *m) {
+    for (unsigned j = 0; j < m->interface_count; j++) {
+        if (runtime->captures[j].fd < 0) continue;
+        struct tpacket_stats stats; socklen_t length = sizeof(stats);
+        if (getsockopt(runtime->captures[j].fd, SOL_PACKET, PACKET_STATISTICS, &stats, &length) < 0) return false;
+        m->interfaces[j].drops += stats.tp_drops;
+    }
+    for (unsigned j = 0; j < m->interface_count; j++) m->interfaces[j].drops = 0;
+    return true;
+}
+
 static bool duid_mac(const char *duid, unsigned char mac[6]) {
     char hex[128]; size_t n = 0;
     for (const char *p = duid; *p && n + 1 < sizeof(hex); p++) if (*p != ':' && *p != '-') hex[n++] = *p;

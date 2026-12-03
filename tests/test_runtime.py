@@ -47,9 +47,9 @@ class RuntimeTests(unittest.TestCase):
         self.process.communicate(timeout=4)
         self.assertEqual(self.process.returncode, 0)
 
-    def request(self, path, method='GET'):
+    def request(self, path, method='GET', headers=None):
         connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=3)
-        connection.request(method, path)
+        connection.request(method, path, headers=headers or {})
         result = connection.getresponse()
         body = result.read()
         headers = dict(result.getheaders())
@@ -88,6 +88,21 @@ class RuntimeTests(unittest.TestCase):
         with socket.create_connection(('127.0.0.1', self.port), timeout=2) as sock:
             sock.sendall(b'GET / HTTP/1.1\r\nX: ' + b'x' * 5000)
             self.assertIn(b'431', sock.recv(4096))
+
+    def test_drop_reset_endpoint(self):
+        first = json.loads(self.request('/api/stats')[2])
+        self.assertEqual(self.request('/api/drops/reset')[0], 404)
+        self.assertEqual(self.request('/api/drops/reset', 'POST')[0], 403)
+        self.assertEqual(self.request('/api/drops/reset', 'OPTIONS')[0], 405)
+        status, _, body = self.request('/api/drops/reset', 'POST', {'X-Requested-With':'iftop-webui'})
+        self.assertEqual(status, 200)
+        reset = json.loads(body)
+        self.assertTrue(reset['reset'])
+        self.assertEqual(reset['started'], first['started'])
+        self.assertEqual([i['drops'] for i in reset['interfaces']], [0, 0])
+        self.assertEqual(reset['interfaces'][1]['error'], first['interfaces'][1]['error'])
+        after = json.loads(self.request('/api/stats')[2])
+        self.assertEqual([i['drops'] for i in after['interfaces']], [0, 0])
 
     def test_slow_client_does_not_stall_sampling(self):
         with socket.create_connection(('127.0.0.1', self.port), timeout=2) as slow:

@@ -35,6 +35,7 @@ if (typeof document !== 'undefined') {
   const byId = id => document.getElementById(id);
   const state = {sequence:null, started:null, interfaces:new Map(), clients:new Map()};
   const interfaceRows = new Map(), clientRows = new Map();
+  let resetVersion = 0;
 
   function draw(canvas, row) {
     const width = canvas.clientWidth, height = canvas.clientHeight;
@@ -127,34 +128,51 @@ if (typeof document !== 'undefined') {
     const drops = data.interfaces.reduce((sum,i) => sum + i.drops, 0);
     if (drops) warnings.push(`Dropped ${drops.toLocaleString('en-US')} captured packets; client rates may be understated.`);
     if (data.client_limit_hits) warnings.push('Client limit reached; some clients are not included.');
-    byId('notice').hidden = !warnings.length; byId('notice').textContent = warnings.join('; ');
+    byId('notice').hidden = !warnings.length; byId('notice-message').textContent = warnings.join('; ');
+    byId('notice-close').hidden = !drops;
     byId('connection').className = 'connection'; byId('connection-text').textContent = 'Live';
     byId('updated').textContent = `Updated ${new Date().toLocaleTimeString('en-GB', {hour12:false})}`;
   }
 
-  async function fetchStats(full) {
+  async function fetchStats(full, resetDrops = false) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 4500);
     try {
       const query = full || state.sequence === null ? '' : `?since=${state.sequence}`;
-      const response = await fetch(`/api/stats${query}`, {cache:'no-store', signal:controller.signal});
+      const response = await fetch(resetDrops ? '/api/drops/reset' : `/api/stats${query}`, {
+        method:resetDrops ? 'POST' : 'GET', headers:resetDrops ? {'X-Requested-With':'iftop-webui'} : {},
+        cache:'no-store', signal:controller.signal
+      });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       return await response.json();
     } finally { clearTimeout(timeout); }
   }
 
   async function refresh() {
+    const version = resetVersion;
     try {
+      if (byId('notice-close').disabled) return;
       let data = await fetchStats(false);
       // A newly learned MAC may inherit history from an earlier IP identity.
       if (!data.reset && ((state.started !== null && state.started !== data.started) || data.clients.some(row => !state.clients.has(row.id)))) data = await fetchStats(true);
-      render(data);
+      if (version === resetVersion) render(data);
     } catch {
+      if (version !== resetVersion) return;
       byId('connection').className = 'connection offline';
       byId('connection-text').textContent = 'Disconnected; retrying';
       byId('updated').textContent = state.sequence === null ? 'Waiting for server' : 'Showing last data';
     } finally { setTimeout(refresh, 1000); }
   }
+
+  byId('notice-close').addEventListener('click', async () => {
+    const button = byId('notice-close');
+    button.disabled = true; resetVersion++;
+    try {
+      render(await fetchStats(true, true));
+    } catch {
+      byId('notice-message').textContent += ' Could not clear packet-drop counters; try again.';
+    } finally { button.disabled = false; }
+  });
 
   const redraw = () => {
     for (const rows of [interfaceRows, clientRows]) for (const tr of rows.values()) draw(tr.canvas, tr.series);

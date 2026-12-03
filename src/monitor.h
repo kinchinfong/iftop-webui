@@ -97,6 +97,7 @@ void linux_wireguard(struct monitor *m, double deadline);
 void linux_init(struct linux_runtime *runtime);
 void linux_refresh(struct linux_runtime *runtime, struct monitor *m, double now);
 void linux_counters(struct linux_runtime *runtime, struct monitor *m);
+bool linux_reset_drops(struct linux_runtime *runtime, struct monitor *m);
 void linux_capture(struct linux_runtime *runtime, struct monitor *m, unsigned iface, short events);
 void linux_close(struct linux_runtime *runtime);
 double monotonic_seconds(void);
@@ -123,7 +124,7 @@ struct http_server {
 };
 int http_open(struct http_server *server, const char *bind_address, unsigned port);
 void http_accept(struct http_server *server, double now);
-void http_step(struct http_server *server, unsigned slot, short events, const struct monitor *m);
+void http_step(struct http_server *server, unsigned slot, short events, struct monitor *m, struct linux_runtime *runtime);
 void http_expire(struct http_server *server, double now);
 void http_close(struct http_server *server);
 

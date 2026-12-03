@@ -91,7 +91,7 @@ int main(int argc, char **argv) {
         }
         if (descriptors[0].revents & POLLIN) http_accept(&server, now);
         for (unsigned j = 0; j < HTTP_CONNECTIONS; j++)
-            if (descriptors[1 + MAX_INTERFACES + j].revents) http_step(&server, j, descriptors[1 + MAX_INTERFACES + j].revents, m);
+            if (descriptors[1 + MAX_INTERFACES + j].revents) http_step(&server, j, descriptors[1 + MAX_INTERFACES + j].revents, m, &runtime);
         http_expire(&server, monotonic_seconds());
     }
     http_close(&server); linux_close(&runtime); free(m); return result;
